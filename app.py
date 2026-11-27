@@ -732,4 +732,29 @@ with st.sidebar:
 
 st.title("🛡️ Logokrisia")
 st.caption(f"창작물을 공개하기 전에 저작권·플랫폼 정책 위험을 미리 확인하는 AI 사전 진단 · {ENGINE_NAME} Beta")
-st.info("이 결과는 법적 판결이 아닌 **창작자 의사결정 보조 리포트**입니다. 최종 판단은 권리자 확인과 각
+st.info("이 결과는 법적 판결이 아닌 **창작자 의사결정 보조 리포트**입니다. 최종 판단은 권리자 확인과 각 플랫폼 정책 원문을 기준으로 해 주세요.")
+
+uploaded = st.file_uploader("영상 또는 음원 파일을 올려 주세요 (최대 200MB · 30분)",
+                            type=sorted(e[1:] for e in VIDEO_EXT | AUDIO_EXT))
+col1, col2 = st.columns(2)
+work_title = col1.text_input("작품 제목 (선택)")
+extra_names = col2.text_input("사용한 곡·소재 이름 (선택, 쉼표로 구분)")
+consent = st.checkbox("진단을 위해 파일이 외부 처리 서비스로 전송되는 것에 동의합니다. (아래 안내 참고)")
+with st.expander("외부 처리 안내"):
+    st.markdown(
+        "- **AI 분석 처리:** Google LLC (미국) — 화면·음성 분석. 현재 베타 무료 등급으로 운영되어 "
+        "전송된 내용이 해당 사업자의 서비스 개선에 활용될 수 있습니다. 분석 직후 삭제를 요청합니다.\n"
+        "- **음원 인식:** AudD (미국), AcoustID (에스토니아) — 음원 일부 또는 음향 지문 전송\n"
+        "- **저작권 등록부 조회:** 한국저작권위원회 — 작품 제목·곡명만 전송\n"
+        "- 미공개 고객 작품 등 민감한 파일은 업로드하지 마세요.")
+
+if st.button("🔍 진단 시작", type="primary", disabled=not (uploaded and consent)):
+    result = analyze(uploaded, work_title, extra_names, {"strict": strict, "music_segments": music_segments})
+    if result:
+        st.session_state["report"] = result
+
+if "report" in st.session_state:
+    render(st.session_state["report"])
+
+st.divider()
+st.caption("국내 저작권 등록정보 출처: 한국저작권위원회 (공공누리 제1유형) · © Logokrisia")
