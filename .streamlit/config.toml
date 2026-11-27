@@ -3,3 +3,6 @@ maxUploadSize = 200
 
 [theme]
 primaryColor = "#6C4CF1"
+
+[client]
+toolbarMode = "minimal"
