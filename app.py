@@ -1,9 +1,9 @@
 """
-Logokrisia MVP (0원 버전)
-- 검열·정책: Google Gemini API 무료 등급 (영상·음성을 직접 보고 판단)
-- 저작권: AcoustID·MusicBrainz(오픈 DB) + 한국저작권위원회 등록부(공공데이터포털)
-          + AudD(가입 시 무료 300회, 선택)
-- 서버: Streamlit Community Cloud (무료)
+Logokrisia MVP (Beta)
+내부 구성 (이용자 화면에는 표시하지 않음)
+- 정책·검열·받아쓰기: Google Gemini API
+- 상용 음원 인식: AudD / 음원 지문: AcoustID·MusicBrainz
+- 국내 저작권 등록부: 한국저작권위원회 (공공데이터포털, odcloud)
 """
 
 import os
@@ -23,10 +23,11 @@ import streamlit as st
 # ─────────────────────────────────────────────
 st.set_page_config(page_title="Logokrisia · 공개 전 리스크 진단", page_icon="🛡️", layout="wide")
 
+ENGINE_NAME = "Logokrisia AI v0.1"
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi"}
 AUDIO_EXT = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
-MAX_DURATION_SEC = 30 * 60      # 무료 서버·무료 한도를 고려해 30분까지
-MUSIC_CLIP_SEC = 15             # AudD에 보내는 음악 조각 길이(초)
+MAX_DURATION_SEC = 30 * 60
+MUSIC_CLIP_SEC = 15
 GEMINI_BASE = "https://generativelanguage.googleapis.com"
 
 LEVEL = {1: "🟡 광고 제한 가능", 2: "🟠 연령 제한·삭제 가능", 3: "🔴 삭제·계정 제재 가능"}
@@ -38,7 +39,6 @@ POLICY_LINKS = {
     "TikTok 커뮤니티 가이드라인": "https://www.tiktok.com/community-guidelines",
 }
 
-# 분류 키 → (한글 이름, YouTube 정책, Instagram 정책, TikTok 정책)
 CATS = {
     "sexual": ("성적 콘텐츠·노출", "과도한 노출 및 성적인 콘텐츠 / 광고주 가이드: 성적인 콘텐츠",
                "나체 및 성적 활동", "민감하고 성숙한 주제"),
@@ -66,6 +66,10 @@ def get_secret(name, default=None):
         return value if str(value).strip() != "" else default
     except Exception:
         return os.environ.get(name, default)
+
+
+SHOW_STATUS = str(get_secret("SHOW_STATUS", "")).lower() == "true"   # 관리자용 연결 상태 표시
+SHOW_DEBUG = str(get_secret("SHOW_DEBUG", "")).lower() == "true"     # 관리자용 상세 오류 표시
 
 
 # ─────────────────────────────────────────────
@@ -116,7 +120,6 @@ def has_audio(path):
 
 
 def compress_for_ai(src, dst, is_video):
-    """Gemini에 보내기 전 용량 줄이기 (360p, 초당 2장, 모노 음성)"""
     if is_video:
         run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-vf", "scale=-2:360", "-r", "2",
              "-c:v", "libx264", "-preset", "veryfast", "-crf", "32",
@@ -158,8 +161,16 @@ def post_with_retry(url, tries=3, **kwargs):
     return resp
 
 
+def warn(rep, user_msg, detail=None):
+    """이용자에게는 쉬운 안내만, 상세 원문은 관리자 모드에서만"""
+    if user_msg not in rep["warnings"]:
+        rep["warnings"].append(user_msg)
+    if detail:
+        rep["debug"].append(f"{user_msg} → {detail}")
+
+
 # ─────────────────────────────────────────────
-# 3. Gemini (무료 등급) — 검열·정책 진단
+# 3. AI 정책 분석 엔진
 # ─────────────────────────────────────────────
 def gemini_upload(path, mime, key):
     size = path.stat().st_size
@@ -172,7 +183,7 @@ def gemini_upload(path, mime, key):
                  "Content-Type": "application/json"},
         json={"file": {"display_name": path.name}}, timeout=60)
     if not r.ok:
-        raise RuntimeError(f"Gemini 업로드 준비 실패 {r.status_code}: {r.text[:300]}")
+        raise RuntimeError(f"upload start {r.status_code}: {r.text[:300]}")
     upload_url = r.headers.get("x-goog-upload-url")
     with open(path, "rb") as f:
         r2 = requests.post(upload_url,
@@ -180,22 +191,21 @@ def gemini_upload(path, mime, key):
                                     "X-Goog-Upload-Command": "upload, finalize"},
                            data=f, timeout=600)
     if not r2.ok:
-        raise RuntimeError(f"Gemini 업로드 실패 {r2.status_code}: {r2.text[:300]}")
+        raise RuntimeError(f"upload {r2.status_code}: {r2.text[:300]}")
     info = r2.json()["file"]
     for _ in range(100):
         state = info.get("state")
         if state == "ACTIVE":
             return info
         if state == "FAILED":
-            raise RuntimeError("Gemini가 파일 처리에 실패했습니다.")
+            raise RuntimeError("file processing failed")
         time.sleep(3)
         info = requests.get(f"{GEMINI_BASE}/v1beta/{info['name']}",
                             headers={"x-goog-api-key": key}, timeout=30).json()
-    raise RuntimeError("Gemini 파일 처리가 너무 오래 걸립니다. 더 짧은 파일로 시도해 주세요.")
+    raise RuntimeError("file processing timeout")
 
 
 def gemini_delete(name, key):
-    """분석이 끝나면 Google 서버에 올린 파일을 바로 삭제"""
     try:
         requests.delete(f"{GEMINI_BASE}/v1beta/{name}", headers={"x-goog-api-key": key}, timeout=30)
     except Exception:
@@ -206,7 +216,6 @@ BAD_MODEL_WORDS = ("tts", "image", "live", "embedding", "audio", "native", "robo
 
 
 def gemini_model_candidates(key, preferred):
-    """무료로 쓸 수 있는 Flash 계열 모델을 자동으로 찾음"""
     base = [m for m in (preferred, "gemini-flash-latest", "gemini-flash-lite-latest") if m]
     try:
         r = requests.get(f"{GEMINI_BASE}/v1beta/models", headers={"x-goog-api-key": key},
@@ -237,6 +246,7 @@ def build_prompt(is_video, strict):
 첨부된 {media}을(를) 처음부터 끝까지 확인하고, 공개 전에 창작자가 알아야 할 위험을 찾으세요.
 법적 판단이 아니라 창작자의 의사결정을 돕는 것이 목적입니다. {level}
 화면에 보이는 타인의 로고·캐릭터·TV/영화 화면·다른 사람의 사진 등은 third_party_content로 기록하세요.
+답변에 AI 모델명이나 회사명을 언급하지 마세요.
 
 반드시 아래 JSON 형식으로만, 한국어로 답하세요.
 {{
@@ -263,7 +273,7 @@ category 분류 키:
 def parse_json(text):
     s, e = text.find("{"), text.rfind("}")
     if s == -1 or e == -1:
-        raise RuntimeError("Gemini 응답에서 결과를 찾지 못했습니다.")
+        raise RuntimeError("no JSON in response")
     return json.loads(text[s:e + 1])
 
 
@@ -293,7 +303,7 @@ def gemini_analyze(key, file_info, prompt, preferred):
         if block or (not text and cand.get("finishReason") in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII")):
             return {"blocked": block or cand.get("finishReason"), "model": model}
         if not text:
-            errors.append(f"{model}: 빈 응답 ({cand.get('finishReason')})")
+            errors.append(f"{model}: empty ({cand.get('finishReason')})")
             continue
         try:
             data = parse_json(text)
@@ -302,7 +312,7 @@ def gemini_analyze(key, file_info, prompt, preferred):
             continue
         data["model"] = model
         return data
-    raise RuntimeError(" / ".join(errors[-3:]) or "사용 가능한 Gemini 모델을 찾지 못했습니다.")
+    raise RuntimeError(" / ".join(errors[-3:]) or "no available model")
 
 
 def issue_row(it):
@@ -321,7 +331,6 @@ def issue_row(it):
 # 4. 저작권 진단
 # ─────────────────────────────────────────────
 def plan_music_starts(duration, segs, n):
-    """Gemini가 찾은 음악 구간을 우선 검사 → AudD 무료 횟수 절약"""
     starts = []
     for s in segs or []:
         try:
@@ -335,7 +344,7 @@ def plan_music_starts(duration, segs, n):
         starts.append(round(mid, 1))
     starts = sorted(set(starts))
     if starts:
-        return starts[:n], "Gemini가 찾은 음악 구간만 검사"
+        return starts[:n], "AI가 감지한 음악 구간 집중 검사"
     if duration <= MUSIC_CLIP_SEC:
         return [0.0], "전체 검사"
     k = max(1, min(n, int(duration // MUSIC_CLIP_SEC)))
@@ -357,11 +366,11 @@ def audd_scan(src, starts, token, workdir):
         try:
             j = r.json()
         except Exception:
-            errors.append(f"AudD 응답 해석 실패 (HTTP {r.status_code})")
+            errors.append(f"HTTP {r.status_code}")
             continue
         if j.get("status") != "success":
             err = j.get("error", {})
-            errors.append(f"AudD 오류 {err.get('error_code', '')}: {err.get('error_message', j)}")
+            errors.append(f"{err.get('error_code', '')}: {err.get('error_message', j)}")
             if str(err.get("error_code")) in ("900", "901", "902"):
                 break
             continue
@@ -393,7 +402,7 @@ def acoustid_lookup(src, key):
             rows.append({"일치도(%)": round(res.get("score", 0) * 100, 1),
                          "곡명": rec.get("title", "(제목 정보 없음)"),
                          "아티스트": ", ".join(a.get("name", "") for a in rec.get("artists", [])),
-                         "MusicBrainz": f"https://musicbrainz.org/recording/{rec.get('id')}"})
+                         "음원 정보": f"https://musicbrainz.org/recording/{rec.get('id')}"})
     return rows
 
 
@@ -414,12 +423,24 @@ def find_items(obj):
 
 
 def kcc_search(keyword, key, endpoint, title_param):
-    params = {"serviceKey": key, "pageNo": 1, "numOfRows": 10, title_param: keyword}
+    """한국저작권위원회 저작권 등록부에서 제목(제호)으로 검색"""
+    if "odcloud" in endpoint:
+        params = {"serviceKey": key, "page": 1, "perPage": 10,
+                  "returnType": "JSON", title_param: keyword}
+    else:
+        params = {"serviceKey": key, "pageNo": 1, "numOfRows": 10, title_param: keyword}
     r = requests.get(endpoint, params=params, timeout=30)
     text = r.text.strip()
     if text.startswith("{"):
-        items = find_items(r.json()) or []
-        return [{k: v for k, v in it.items() if not isinstance(v, (dict, list))}
+        j = r.json()
+        items = j.get("data")
+        if items is None:
+            items = find_items(j)
+        if items is None:
+            raise RuntimeError(j.get("msg") or j.get("message") or f"HTTP {r.status_code}: {text[:150]}")
+        names = {"REG_ID": "등록번호", "CONT_TITLE": "제호(제목)",
+                 "AUTHOR_NAME": "저작자", "REG_DATE": "등록일자"}
+        return [{names.get(k, k): v for k, v in it.items() if not isinstance(v, (dict, list))}
                 for it in items if isinstance(it, dict)]
     try:
         root = ET.fromstring(text)
@@ -437,9 +458,10 @@ def kcc_search(keyword, key, endpoint, title_param):
 # 5. 전체 진단 실행
 # ─────────────────────────────────────────────
 def analyze(uploaded, work_title, extra_names, cfg):
-    rep = {"file": uploaded.name, "warnings": [], "music": [], "music_desc": [], "music_mode": "",
-           "acoustid": [], "kcc": [], "issues": [], "transcript": [], "summary": "",
-           "monetization": [], "checklist": [], "model": "", "duration": 0, "is_video": False}
+    rep = {"file": uploaded.name, "warnings": [], "debug": [], "music": [], "music_desc": [],
+           "music_mode": "", "acoustid": [], "kcc": [], "issues": [], "transcript": [],
+           "summary": "", "monetization": [], "checklist": [], "model": "",
+           "duration": 0, "is_video": False}
     keys = {
         "gemini": get_secret("GEMINI_API_KEY"),
         "gemini_model": get_secret("GEMINI_MODEL"),
@@ -461,21 +483,23 @@ def analyze(uploaded, work_title, extra_names, cfg):
         status.write("① 파일 정보 확인 중")
         try:
             duration = probe_duration(src)
-        except Exception as e:
+        except Exception:
             status.update(label="파일을 읽지 못했습니다", state="error")
-            st.error(f"파일을 열 수 없습니다. 손상되었거나 지원하지 않는 형식일 수 있습니다. ({e})")
+            st.error("파일을 열 수 없습니다. 손상되었거나 지원하지 않는 형식일 수 있습니다.")
             return None
         if duration > MAX_DURATION_SEC:
             status.update(label="파일이 너무 깁니다", state="error")
-            st.error("무료 버전은 30분 이하 파일만 진단할 수 있습니다. 영상을 나눠서 올려 주세요.")
+            st.error("현재 30분 이하 파일만 진단할 수 있습니다. 영상을 나눠서 올려 주세요.")
             return None
         rep["duration"] = duration
         audio_ok = has_audio(src)
+        if not audio_ok:
+            warn(rep, "소리가 없는 파일이라 음악·음성 진단을 건너뛰었습니다.")
 
-        # ② Gemini 정책 진단
+        # ② AI 정책 분석
         gem_music = []
         if keys["gemini"]:
-            status.write("② Gemini가 영상·소리를 확인하며 정책 위험을 찾는 중 (1~3분)")
+            status.write("② AI 엔진이 화면·음성을 분석해 정책 위험을 찾는 중 (1~3분)")
             info = None
             try:
                 ai_file = work / ("ai.mp4" if is_video else "ai.mp3")
@@ -488,10 +512,11 @@ def analyze(uploaded, work_title, extra_names, cfg):
                     rep["issues"].append({
                         "위치": "전체", "출처": "파일 전체", "유형": "매우 노골적·유해한 내용 가능성",
                         "위험도": LEVEL[3],
-                        "근거": f"Gemini가 안전상의 이유로 분석 자체를 거부했습니다({data['blocked']}).",
+                        "근거": "AI 안전 필터가 분석 자체를 거부할 만큼 민감한 내용이 감지되었습니다.",
                         "수정 제안": "노골적인 장면·표현이 있는지 직접 확인하세요.",
                         "YouTube": "커뮤니티 가이드 전반", "Instagram": "커뮤니티 가이드라인 전반",
                         "TikTok": "커뮤니티 가이드라인 전반", "_sev": 3})
+                    rep["debug"].append(f"blocked: {data['blocked']}")
                 else:
                     rep["summary"] = data.get("summary", "")
                     rep["transcript"] = data.get("transcript") or []
@@ -501,35 +526,37 @@ def analyze(uploaded, work_title, extra_names, cfg):
                     rep["music_desc"] = gem_music
                     rep["issues"] += [issue_row(it) for it in (data.get("issues") or []) if isinstance(it, dict)]
             except Exception as e:
-                rep["warnings"].append(f"Gemini 정책 진단 실패: {e}")
+                warn(rep, "AI 정책 분석을 완료하지 못했습니다. 잠시 후 다시 시도해 주세요. "
+                          "(오늘 분석 가능 횟수를 모두 사용했을 수 있습니다.)", str(e))
             finally:
                 if info:
                     gemini_delete(info["name"], keys["gemini"])
         else:
-            rep["warnings"].append("GEMINI_API_KEY가 없어 검열(정책) 진단을 건너뛰었습니다.")
+            warn(rep, "AI 정책 분석 엔진이 연결되지 않아 이 항목을 건너뛰었습니다.")
 
-        # ③ AudD 상용 음악 감지
+        # ③ 상용 음원 인식
         if audio_ok and keys["audd"] and cfg["music_segments"] > 0:
-            status.write("③ 상용 음악 DB(AudD)와 대조 중")
+            status.write("③ 상용 음원 인식 DB와 대조 중")
             starts, mode = plan_music_starts(duration, gem_music, cfg["music_segments"])
-            rep["music_mode"] = f"{mode} · {len(starts)}회 사용"
+            rep["music_mode"] = f"{mode} · {len(starts)}개 구간"
             try:
                 rep["music"], errs = audd_scan(src, starts, keys["audd"], work)
-                rep["warnings"] += errs[:3]
+                if errs:
+                    warn(rep, "상용 음원 인식 중 일부 구간을 확인하지 못했습니다.", "; ".join(errs[:3]))
             except Exception as e:
-                rep["warnings"].append(f"AudD 음악 인식 실패: {e}")
+                warn(rep, "상용 음원 인식을 완료하지 못했습니다.", str(e))
 
-        # ④ AcoustID 전체 지문 대조
+        # ④ 글로벌 음원 지문 대조
         if audio_ok and keys["acoustid"]:
-            status.write("④ 오픈 음원 지문 DB(AcoustID·MusicBrainz)와 대조 중")
+            status.write("④ 글로벌 음원 지문 DB와 대조 중")
             try:
                 rep["acoustid"] = acoustid_lookup(src, keys["acoustid"])
             except Exception as e:
-                rep["warnings"].append(f"AcoustID 대조 실패: {e}")
+                warn(rep, "글로벌 음원 지문 대조를 완료하지 못했습니다.", str(e))
 
-        # ⑤ 한국저작권위원회 등록부
+        # ⑤ 국내 저작권 등록부
         if keys["datagokr"] and keys["kcc_endpoint"] and keys["kcc_param"]:
-            status.write("⑤ 한국저작권위원회 저작권 등록부 조회 중")
+            status.write("⑤ 국내 저작권 등록부 조회 중")
             words = [work_title] + [w.strip() for w in extra_names.split(",")]
             words += [m["곡명"] for m in rep["music"]][:5]
             words += [a["곡명"] for a in rep["acoustid"] if a["일치도(%)"] >= 80][:2]
@@ -542,8 +569,10 @@ def analyze(uploaded, work_title, extra_names, cfg):
                     for row in kcc_search(w, keys["datagokr"], keys["kcc_endpoint"], keys["kcc_param"]):
                         rep["kcc"].append({"검색어": w, **row})
                 except Exception as e:
-                    rep["warnings"].append(f"저작권 등록부 조회 실패('{w}'): {e}")
+                    warn(rep, "국내 저작권 등록부 조회를 완료하지 못했습니다.", f"'{w}': {e}")
                     break
+        else:
+            warn(rep, "국내 저작권 등록부가 연결되지 않아 이 항목을 건너뛰었습니다.")
 
         status.update(label="진단 완료", state="complete", expanded=False)
     return rep
@@ -564,14 +593,15 @@ def overall_grade(rep):
 
 def build_markdown(rep):
     md = ["# Logokrisia 사전 진단 리포트", f"- 파일: {rep['file']}",
-          f"- 길이: {fmt_time(rep['duration'])}", f"- 종합 위험도: {overall_grade(rep)}", "",
+          f"- 길이: {fmt_time(rep['duration'])}", f"- 분석 엔진: {ENGINE_NAME}",
+          f"- 종합 위험도: {overall_grade(rep)}", "",
           "> 본 리포트는 법적 판단이 아닌 창작자 의사결정 보조 자료입니다.", ""]
     if rep["summary"]:
         md += ["## 종합 의견", rep["summary"], ""]
-    md += ["## 음악 저작권"]
+    md += ["## 상용 음원 인식"]
     md += [f"- {m['감지 구간']} | {m['아티스트']} - {m['곡명']} ({m['레이블(권리 추정)']})"
            for m in rep["music"]] or ["- 감지된 상용 음악 없음"]
-    md += ["", "## 오픈 음원 DB 대조 (AcoustID)"]
+    md += ["", "## 글로벌 음원 지문 대조"]
     md += [f"- {a['일치도(%)']}% | {a['아티스트']} - {a['곡명']}" for a in rep["acoustid"]] or ["- 일치 결과 없음"]
     md += ["", f"## 국내 저작권 등록부 검색: {len(rep['kcc'])}건", "", "## 플랫폼 정책 위험"]
     md += [f"- {i['위치']} [{i['출처']}] {i['유형']} {i['위험도']} — {i['근거']} → 제안: {i['수정 제안']}"
@@ -580,6 +610,7 @@ def build_markdown(rep):
         md += ["", "## 광고 수익 관점"] + [f"- {x}" for x in rep["monetization"]]
     if rep["checklist"]:
         md += ["", "## 공개 전 체크리스트"] + [f"- [ ] {x}" for x in rep["checklist"]]
+    md += ["", "---", "국내 저작권 등록정보 출처: 한국저작권위원회 (공공누리 제1유형)"]
     return "\n".join(md)
 
 
@@ -589,14 +620,19 @@ def render(rep):
     c1.metric("종합 위험도", overall_grade(rep))
     c2.metric("감지된 상용 음악", f"{len(rep['music'])}곡")
     c3.metric("정책 위험 항목", f"{len(rep['issues'])}건")
-    c4.metric("분석 모델", rep["model"] or "-")
+    c4.metric("분석 엔진", ENGINE_NAME)
     for w in rep["warnings"]:
         st.warning(w)
+    if SHOW_DEBUG and (rep["debug"] or rep["model"]):
+        with st.expander("🔧 관리자용 상세 정보"):
+            st.write(f"내부 모델: {rep['model'] or '-'}")
+            for d in rep["debug"]:
+                st.code(d)
 
     t1, t2, t3, t4, t5 = st.tabs(["🎵 저작권", "🚦 플랫폼 정책", "💡 수정 가이드", "📝 음성 전사", "📄 리포트 받기"])
 
     with t1:
-        st.markdown("#### 상용 음악 감지 (AudD 음악 DB)")
+        st.markdown("#### 상용 음원 인식")
         if rep["music_mode"]:
             st.caption(rep["music_mode"])
         if rep["music"]:
@@ -604,9 +640,9 @@ def render(rep):
                          column_config={"링크": st.column_config.LinkColumn("링크")})
             st.caption("감지된 곡은 YouTube 저작권 클레임 가능성이 높습니다. 사용 허락을 받았는지 확인하거나 무료 음원으로 교체하세요.")
         else:
-            st.info("감지된 상용 음악이 없습니다. (AudD 토큰이 없으면 이 검사는 건너뜁니다.)")
+            st.info("감지된 상용 음악이 없습니다.")
         if rep["music_desc"]:
-            st.markdown("##### Gemini가 들은 음악 구간")
+            st.markdown("##### AI가 감지한 음악 구간")
             st.dataframe(pd.DataFrame([{"구간": f"{fmt_time(m.get('start_sec'))}~{fmt_time(m.get('end_sec'))}",
                                         "설명": m.get("description", "")} for m in rep["music_desc"]
                                        if isinstance(m, dict)]),
@@ -617,14 +653,14 @@ def render(rep):
             st.markdown("##### 화면 속 타인 저작물·로고·캐릭터")
             st.dataframe(pd.DataFrame(third).drop(columns=["_sev"]), width="stretch", hide_index=True)
 
-        st.markdown("#### 음원 전체 지문 대조 (AcoustID · MusicBrainz)")
+        st.markdown("#### 글로벌 음원 지문 대조")
         if rep["acoustid"]:
             st.dataframe(pd.DataFrame(rep["acoustid"]), width="stretch", hide_index=True,
-                         column_config={"MusicBrainz": st.column_config.LinkColumn("MusicBrainz")})
+                         column_config={"음원 정보": st.column_config.LinkColumn("음원 정보")})
         else:
-            st.info("일치하는 음원이 없습니다. (영상 속 짧은 배경음악은 위 AudD 결과를 참고하세요.)")
+            st.info("일치하는 음원이 없습니다. (영상 속 짧은 배경음악은 위 상용 음원 인식 결과를 참고하세요.)")
 
-        st.markdown("#### 국내 저작권 등록부 (한국저작권위원회)")
+        st.markdown("#### 국내 저작권 등록부")
         if rep["kcc"]:
             st.dataframe(pd.DataFrame(rep["kcc"]), width="stretch", hide_index=True)
             st.caption("같거나 비슷한 제목의 등록 저작물이 있다는 뜻입니다. 실제 동일 저작물인지는 확인이 필요합니다.")
@@ -680,36 +716,20 @@ with st.sidebar:
     st.header("⚙️ 진단 설정")
     strict = st.radio("판정 기준", ["보수적", "보통"], index=0,
                       help="보수적: 애매한 것도 표시 / 보통: 실제 제재 가능성이 있는 것만 표시")
-    music_segments = st.slider("AudD 음악 검사 횟수 (무료 300회 절약)", 0, 10, 4)
-    st.divider()
-    st.subheader("🔑 연결 상태")
-    for label, ok in [
-        ("Gemini (검열·정책·받아쓰기)", get_secret("GEMINI_API_KEY")),
-        ("AcoustID (오픈 음원 DB)", get_secret("ACOUSTID_API_KEY")),
-        ("공공데이터포털 (저작권 등록부)", get_secret("DATA_GO_KR_KEY") and get_secret("KCC_ENDPOINT")
-         and get_secret("KCC_TITLE_PARAM")),
-        ("AudD (상용 음악, 선택)", get_secret("AUDD_API_TOKEN")),
-    ]:
-        st.write(("✅ " if ok else "⚪ ") + label)
+    music_segments = st.slider("음원 인식 검사 구간 수", 0, 10, 4,
+                               help="영상 1개당 상용 음원을 확인할 구간 수입니다.")
+    if SHOW_STATUS:
+        st.divider()
+        st.subheader("🔌 엔진 연결 상태 (관리자)")
+        for label, ok in [
+            ("검열·정책·받아쓰기 AI", get_secret("GEMINI_API_KEY")),
+            ("상용 음원 인식 DB", get_secret("AUDD_API_TOKEN")),
+            ("글로벌 음원 지문 DB", get_secret("ACOUSTID_API_KEY")),
+            ("국내 저작권 등록부", get_secret("DATA_GO_KR_KEY") and get_secret("KCC_ENDPOINT")
+             and get_secret("KCC_TITLE_PARAM")),
+        ]:
+            st.write(("✅ " if ok else "⚪ ") + label)
 
 st.title("🛡️ Logokrisia")
-st.caption("창작물을 공개하기 전에 저작권·플랫폼 정책 위험을 미리 확인하는 AI 사전 진단 (MVP · 무료 버전)")
-st.info("이 결과는 법적 판결이 아닌 **창작자 의사결정 보조 리포트**입니다. 최종 판단은 권리자 확인과 각 플랫폼 정책 원문을 기준으로 해 주세요.")
-
-uploaded = st.file_uploader("영상 또는 음원 파일을 올려 주세요 (최대 200MB · 30분)",
-                            type=sorted(e[1:] for e in VIDEO_EXT | AUDIO_EXT))
-col1, col2 = st.columns(2)
-work_title = col1.text_input("작품 제목 (선택)")
-extra_names = col2.text_input("사용한 곡·소재 이름 (선택, 쉼표로 구분)")
-consent = st.checkbox(
-    "진단을 위해 파일이 외부 서비스(Google Gemini·AudD·AcoustID)로 전송되며, "
-    "Google 무료 등급에서는 전송된 내용이 Google 서비스 개선에 쓰일 수 있다는 점을 확인했습니다. "
-    "(분석 후 Google 서버의 파일은 바로 삭제 요청됩니다.)")
-
-if st.button("🔍 진단 시작", type="primary", disabled=not (uploaded and consent)):
-    result = analyze(uploaded, work_title, extra_names, {"strict": strict, "music_segments": music_segments})
-    if result:
-        st.session_state["report"] = result
-
-if "report" in st.session_state:
-    render(st.session_state["report"])
+st.caption(f"창작물을 공개하기 전에 저작권·플랫폼 정책 위험을 미리 확인하는 AI 사전 진단 · {ENGINE_NAME} Beta")
+st.info("이 결과는 법적 판결이 아닌 **창작자 의사결정 보조 리포트**입니다. 최종 판단은 권리자 확인과 각
